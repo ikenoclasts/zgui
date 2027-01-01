@@ -86,7 +86,11 @@ impl Encodings {
     ///
     /// A cache with no bound is a leak with a nice name: a document that scrolls through a thousand
     /// distinct icons would keep every one of them encoded for the life of the process.
-    pub const BYTE_CAP: usize = 64 << 20;
+    ///
+    /// Encoding again is cheap and an entry holds about a kilobyte, so this is some thousands of
+    /// them. A picture that fills text makes one per glyph and per frame of its animation, and all
+    /// of those are looked through when the cap is passed.
+    pub const BYTE_CAP: usize = 8 << 20;
 
     /// An empty cache.
     pub fn new() -> Self {
@@ -123,7 +127,7 @@ impl Encodings {
                 self.misses += 1;
                 let mut scene = Scene::new();
                 encode(&mut scene);
-                let bytes = bytes_of(&scene);
+                let bytes = bytes_of(&scene, &item.path);
                 self.bytes += bytes;
                 free.insert(Entry {
                     path: std::sync::Arc::clone(&item.path),
@@ -143,6 +147,9 @@ impl Encodings {
     /// *this* frame is still there next frame; evicting every frame would make it a cache of one
     /// frame and re-encode a scrolled-away row the moment it came back. An encoding this frame drew
     /// stays even when the cap is exceeded, because the next frame draws it again.
+    ///
+    /// A quarter of the cap is freed at once, so that content which changes every frame does not
+    /// have every entry looked through every frame.
     pub fn end_frame(&mut self) {
         if self.bytes > self.cap {
             let mut stale: Vec<(u64, Fingerprint)> = self
@@ -153,7 +160,7 @@ impl Encodings {
                 .collect();
             stale.sort_unstable_by_key(|(used, _)| *used);
             for (_, key) in stale {
-                if self.bytes <= self.cap {
+                if self.bytes <= self.cap - self.cap / 4 {
                     break;
                 }
                 if let Some(entry) = self.entries.remove(&key) {
@@ -185,17 +192,25 @@ impl Encodings {
     }
 }
 
-/// The bytes one encoded sub-scene holds in its streams and its ramps.
-fn bytes_of(scene: &Scene) -> usize {
-    use std::mem::size_of_val;
+/// The bytes one entry holds: its place in the map, its streams and its geometry.
+///
+/// The streams alone are a small part of that: the encoding of one glyph is some two hundred bytes
+/// in half a dozen allocations, and the entry around it is several times as large.
+fn bytes_of(scene: &Scene, path: &kurbo::BezPath) -> usize {
+    fn held<T>(stream: &Vec<T>) -> usize {
+        stream.capacity() * size_of::<T>()
+    }
     let encoding = scene.encoding();
-    size_of_val(encoding.path_tags.as_slice())
-        + size_of_val(encoding.path_data.as_slice())
-        + size_of_val(encoding.draw_tags.as_slice())
-        + size_of_val(encoding.draw_data.as_slice())
-        + size_of_val(encoding.transforms.as_slice())
-        + size_of_val(encoding.styles.as_slice())
-        + size_of_val(encoding.resources.color_stops.as_slice())
+    size_of::<(Fingerprint, Entry)>()
+        + held(&encoding.path_tags)
+        + held(&encoding.path_data)
+        + held(&encoding.draw_tags)
+        + held(&encoding.draw_data)
+        + held(&encoding.transforms)
+        + held(&encoding.styles)
+        + held(&encoding.resources.patches)
+        + held(&encoding.resources.color_stops)
+        + size_of_val(path.elements())
 }
 
 /// What `item`'s encoding depends on.
@@ -365,14 +380,14 @@ mod tests {
     #[test]
     fn entries_past_the_byte_cap_go_oldest_first() {
         let paints = zgui_scene::PaintTable::default();
-        let paths = [square(8.0), square(16.0), square(24.0)];
+        let paths = [square(8.0), square(16.0), square(24.0), square(32.0)];
         let mut measure = Encodings::new();
         measure.get(&item(0, &paths[0]), &paints, encode);
         let one = measure.bytes();
         assert!(one > 0, "an encoding of a square holds bytes");
 
-        // Room for two of the three.
-        let mut encodings = Encodings::with_cap(2 * one);
+        // Room for three of the four, of which a quarter goes once it is passed.
+        let mut encodings = Encodings::with_cap(3 * one);
         for path in &paths {
             encodings.get(&item(0, path), &paints, encode);
             encodings.end_frame();
@@ -381,10 +396,10 @@ mod tests {
         assert_eq!(encodings.bytes(), 2 * one);
 
         let mut encoded = false;
-        encodings.get(&item(0, &paths[1]), &paints, |_| encoded = true);
+        encodings.get(&item(0, &paths[2]), &paints, |_| encoded = true);
         assert!(
             !encoded,
-            "the second square was drawn after the first and stays"
+            "the third square was drawn after the first two and stays"
         );
         encodings.get(&item(0, &paths[0]), &paints, |_| encoded = true);
         assert!(
